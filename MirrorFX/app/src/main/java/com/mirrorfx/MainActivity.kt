@@ -14,6 +14,7 @@ import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
+import androidx.camera.core.Camera
 import androidx.camera.lifecycle.ProcessCameraProvider
 import com.google.mediapipe.framework.image.*
 import com.google.mediapipe.tasks.core.BaseOptions
@@ -139,7 +140,24 @@ class MainActivity : ComponentActivity() {
         body.segmentationMasks().ifPresent { masks ->
             masks.forEach { mask ->
                 val buf = ByteBufferExtractor.extract(mask).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                for (i in px.indices) conf[i] = maxOf(conf[i], buf.get(i))
+                // MediaPipe masks may be lower resolution than the camera frame.
+                // Scale frame coordinates into mask coordinates instead of assuming
+                // one mask value exists for every camera pixel.
+                val maskWidth = mask.width
+                val maskHeight = mask.height
+                if (maskWidth > 0 && maskHeight > 0) {
+                    for (y in 0 until frame.height) {
+                        val maskY = (y.toLong() * maskHeight / frame.height).toInt()
+                        for (x in 0 until frame.width) {
+                            val maskX = (x.toLong() * maskWidth / frame.width).toInt()
+                            val maskIndex = maskY * maskWidth + maskX
+                            if (maskIndex < buf.limit()) {
+                                val pixelIndex = y * frame.width + x
+                                conf[pixelIndex] = maxOf(conf[pixelIndex], buf.get(maskIndex))
+                            }
+                        }
+                    }
+                }
                 mask.close()
             }
         }
