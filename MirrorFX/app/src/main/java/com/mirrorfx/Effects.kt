@@ -8,7 +8,7 @@ enum class Mode(val title: String) { CLONES("چندحاله"), AVATAR("آوات�
 
 /** cut = person with transparent background, poses = body landmarks, faces = blendshapes per person */
 class Scene(val frame: Bitmap, val cut: Bitmap, val poses: List<List<NormalizedLandmark>>,
-            val faces: List<Map<String, Float>>)
+            val faces: List<List<NormalizedLandmark>?>)
 
 private class Layer(val bmp: Bitmap, val anchor: PointF?, val size: Float)
 
@@ -35,22 +35,24 @@ class Effects {
         while (history.size > 40) history.removeFirst()
         when (mode) {
             Mode.CLONES -> {
-                c.drawColor(0x99000018.toInt())
-                for (i in count downTo 1) {        // each clone is an earlier moment of you
-                    val old = history[max(0, history.lastIndex - i * 6)]
-                    val side = if (i % 2 == 0) 1 else -1
-                    paint.colorFilter = PorterDuffColorFilter(tints[(i - 1) % 4], PorterDuff.Mode.MULTIPLY)
-                    paint.alpha = 235 - i * 25
-                    c.drawBitmap(old, side * ((i + 1) / 2) * w * .23f, 0f, paint)
+                for (i in count downTo 1) {     // soft echoes of earlier moments, always behind you
+                    val old = history[max(0, history.lastIndex - i * 5)]
+                    val ring = (i + 1) / 2; val side = if (i % 2 == 0) 1 else -1
+                    val k = 1f - ring * .04f
+                    c.save(); c.translate(side * ring * w * .17f, 0f); c.scale(k, k, w / 2, h)
+                    paint.alpha = max(60, 210 - ring * 50)
+                    c.drawBitmap(old, 0f, 0f, paint); c.restore()
                 }
                 reset(); c.drawBitmap(s.cut, 0f, 0f, paint)
             }
             Mode.AVATAR -> {
-                paint.shader = LinearGradient(0f, 0f, 0f, h, 0xFF15083A.toInt(), 0xFF064B5C.toInt(), Shader.TileMode.CLAMP)
+                paint.shader = LinearGradient(0f, 0f, 0f, h, 0xFF2B2522.toInt(), 0xFF0C0B0D.toInt(), Shader.TileMode.CLAMP)
                 c.drawRect(0f, 0f, w, h, paint); reset()
-                s.poses.forEachIndexed { i, p -> avatar(c, s, p, i, 255) }
+                s.poses.forEachIndexed { i, p -> human(c, s, p, i) }
             }
-            Mode.BEHIND -> s.poses.forEachIndexed { i, p -> avatar(c, s, p, i, 185) }
+            Mode.BEHIND -> s.poses.forEachIndexed { i, p ->   // character stands in front, you behind it
+                c.save(); c.translate(w * .2f, h * .04f); human(c, s, p, i); c.restore()
+            }
             Mode.MERGE -> {
                 val now = s.poses.firstOrNull()
                 layers.forEachIndexed { i, l ->
@@ -76,58 +78,88 @@ class Effects {
     private fun shoulders(p: List<NormalizedLandmark>, f: Bitmap) =
         pt(p[11], f).let { a -> pt(p[12], f).let { b -> hypot(a.x - b.x, a.y - b.y) } }
 
-    /** A neon robot driven by the body, hands, feet and face. */
-    private fun avatar(c: Canvas, s: Scene, p: List<NormalizedLandmark>, n: Int, alpha: Int) {
-        val f = s.frame; val u = max(shoulders(p, f), 30f); val color = tints[n % 4]
-        fun seen(i: Int) = p[i].visibility().orElse(0f) > .4f
-        fun bone(a: Int, b: Int, width: Float) {
-            if (!seen(a) || !seen(b)) return
-            val x = pt(p[a], f); val y = pt(p[b], f)
-            paint.strokeCap = Paint.Cap.ROUND; paint.style = Paint.Style.STROKE
-            paint.color = color; paint.alpha = alpha; paint.strokeWidth = u * width
-            c.drawLine(x.x, x.y, y.x, y.y, paint)
-            paint.color = Color.WHITE; paint.alpha = alpha; paint.strokeWidth = u * width * .3f
-            c.drawLine(x.x, x.y, y.x, y.y, paint)
-            paint.style = Paint.Style.FILL; c.drawCircle(y.x, y.y, u * width * .4f, paint)
+    private var skin = 0xFFC99274.toInt()
+    private var shirt = 0xFF5A6478.toInt()
+    private var pants = 0xFF2D3142.toInt()
+
+    private fun shade(c: Int, k: Float) = Color.rgb(min(255f, Color.red(c) * k).toInt(),
+        min(255f, Color.green(c) * k).toInt(), min(255f, Color.blue(c) * k).toInt())
+
+    /** Takes a colour from the real person and blends it in slowly to avoid flicker. */
+    private fun sample(f: Bitmap, p: PointF, old: Int): Int {
+        val x = p.x.toInt(); val y = p.y.toInt()
+        if (x !in 0 until f.width || y !in 0 until f.height) return old
+        val n = f.getPixel(x, y)
+        fun mix(a: Int, b: Int) = (a * 9 + b) / 10
+        return Color.rgb(mix(Color.red(old), Color.red(n)), mix(Color.green(old), Color.green(n)),
+            mix(Color.blue(old), Color.blue(n)))
+    }
+
+    private fun volume(a: PointF, b: PointF, r: Float, color: Int) {
+        val d = max(1f, hypot(b.x - a.x, b.y - a.y))
+        val nx = -(b.y - a.y) / d * r; val ny = (b.x - a.x) / d * r
+        val m = mid(a, b)
+        paint.shader = LinearGradient(m.x + nx, m.y + ny, m.x - nx, m.y - ny,
+            intArrayOf(shade(color, .6f), shade(color, 1.15f), shade(color, .75f)), null, Shader.TileMode.CLAMP)
+    }
+
+    /** Rounded, tapered body part with light and shadow. */
+    private fun limb(c: Canvas, a: PointF, b: PointF, ra: Float, rb: Float, color: Int) {
+        val ang = atan2(b.y - a.y, b.x - a.x); val deg = Math.toDegrees(ang.toDouble()).toFloat()
+        val path = Path()
+        path.arcTo(RectF(a.x - ra, a.y - ra, a.x + ra, a.y + ra), deg + 90, 180f)
+        path.arcTo(RectF(b.x - rb, b.y - rb, b.x + rb, b.y + rb), deg - 90, 180f)
+        path.close()
+        volume(a, b, max(ra, rb), color); c.drawPath(path, paint); paint.shader = null
+    }
+
+    /** Human character: drawn body in your clothing colours, with your live head, hair and expressions. */
+    private fun human(c: Canvas, s: Scene, p: List<NormalizedLandmark>, n: Int) {
+        val f = s.frame; val u = max(shoulders(p, f), 30f)
+        fun q(i: Int) = pt(p[i], f)
+        fun seen(vararg i: Int) = i.all { p[it].visibility().orElse(0f) > .4f }
+        val face = s.faces.getOrNull(n)
+        val chin = mid(q(9), q(10))
+        if (seen(11, 12)) {
+            shirt = sample(f, mid(chest(p, f), mid(q(23), q(24))), shirt)
+            face?.let { skin = sample(f, pt(it[50], f), skin) }
         }
-        // torso
-        if (seen(11) && seen(12)) {
-            val q = listOf(11, 12, 24, 23).map { pt(p[it], f) }
-            val path = Path().apply { moveTo(q[0].x, q[0].y); q.drop(1).forEach { lineTo(it.x, it.y) }; close() }
-            paint.style = Paint.Style.FILL; paint.color = color; paint.alpha = alpha
-            c.drawPath(path, paint)
-            val heart = mid(chest(p, f), mid(q[2], q[3]))
-            paint.color = Color.WHITE; paint.alpha = alpha; c.drawCircle(heart.x, heart.y, u * .12f, paint)
+        if (seen(23, 25)) pants = sample(f, mid(q(23), q(25)), pants)
+        reset()
+        for ((hip, knee, ankle, toe) in listOf(listOf(23, 25, 27, 31), listOf(24, 26, 28, 32))) {
+            if (seen(hip, knee)) limb(c, q(hip), q(knee), u * .2f, u * .14f, pants)
+            if (seen(knee, ankle)) limb(c, q(knee), q(ankle), u * .14f, u * .09f, pants)
+            if (seen(ankle, toe)) limb(c, q(ankle), q(toe), u * .1f, u * .08f, 0xFF3A2C26.toInt())
         }
-        // arms, legs, fingers, feet
-        intArrayOf(11,13, 13,15, 12,14, 14,16, 23,25, 25,27, 24,26, 26,28).toList().chunked(2)
-            .forEach { bone(it[0], it[1], .22f) }
-        intArrayOf(15,17, 15,19, 15,21, 16,18, 16,20, 16,22).toList().chunked(2).forEach { bone(it[0], it[1], .09f) }
-        bone(27, 31, .16f); bone(28, 32, .16f)
-        if (!seen(0)) return
-        // head follows position and tilt, face follows expressions
-        val nose = pt(p[0], f); val a = pt(p[7], f); val b = pt(p[8], f)
-        val left = if (a.x < b.x) a else b; val right = if (a.x < b.x) b else a
-        val r = max(hypot(a.x - b.x, a.y - b.y) * .85f, u * .28f)
-        val face = s.faces.getOrNull(n) ?: emptyMap()
-        fun v(k: String) = face[k] ?: 0f
+        if (seen(11, 12)) {
+            val l = q(11); val r = q(12); val hl = q(23); val hr = q(24); val top = chest(p, f)
+            limb(c, top, chin, u * .13f, u * .11f, skin)
+            val body = Path().apply {
+                moveTo(l.x, l.y); quadTo(top.x, top.y - u * .2f, r.x, r.y)
+                quadTo((r.x * 2 + hr.x * 2) / 4 * .9f + top.x * .1f, (r.y + hr.y) / 2, hr.x, hr.y)
+                lineTo(hl.x, hl.y)
+                quadTo((l.x * 2 + hl.x * 2) / 4 * .9f + top.x * .1f, (l.y + hl.y) / 2, l.x, l.y); close()
+            }
+            volume(top, mid(hl, hr), u * .6f, shirt); c.drawPath(body, paint); paint.shader = null
+        }
+        for ((sh, el, wr) in listOf(Triple(11, 13, 15), Triple(12, 14, 16))) {
+            if (seen(sh, el)) limb(c, q(sh), q(el), u * .15f, u * .1f, shirt)
+            if (!seen(el, wr)) continue
+            limb(c, q(el), q(wr), u * .095f, u * .06f, skin)
+            val tips = listOf(wr + 2, wr + 4, wr + 6)        // pinky, index, thumb
+            limb(c, q(wr), mid(q(tips[0]), q(tips[1])), u * .07f, u * .08f, skin)
+            tips.forEach { limb(c, q(wr), q(it), u * .045f, u * .03f, skin) }
+        }
+        // head: real pixels, so eyes, mouth and hair match you exactly
+        val xs = face?.map { it.x() * f.width } ?: listOf(q(7).x, q(8).x)
+        val ys = face?.map { it.y() * f.height } ?: listOf(q(0).y - u * .25f, q(0).y + u * .3f)
+        val x0 = xs.minOrNull()!!; val x1 = xs.maxOrNull()!!; val y0 = ys.minOrNull()!!; val y1 = ys.maxOrNull()!!
+        val fw = x1 - x0; val fh = y1 - y0
         c.save()
-        c.rotate(Math.toDegrees(atan2(right.y - left.y, right.x - left.x).toDouble()).toFloat(), nose.x, nose.y)
-        paint.style = Paint.Style.FILL; paint.color = color; paint.alpha = alpha
-        c.drawRoundRect(nose.x - r, nose.y - r * 1.2f, nose.x + r, nose.y + r, r * .6f, r * .6f, paint)
-        for ((side, blink) in listOf(-1 to v("eyeBlinkRight"), 1 to v("eyeBlinkLeft"))) {
-            val x = nose.x + side * r * .42f; val y = nose.y - r * .3f
-            val open = r * .24f * max(.1f, 1 - blink * 1.4f)
-            paint.color = Color.WHITE; c.drawOval(x - r * .24f, y - open, x + r * .24f, y + open, paint)
-            paint.color = Color.BLACK; c.drawCircle(x, y, min(open, r * .11f), paint)
-            paint.color = Color.WHITE; paint.strokeWidth = r * .08f
-            val brow = y - r * (.38f + v("browInnerUp") * .25f)
-            c.drawLine(x - r * .22f, brow, x + r * .22f, brow, paint)
-        }
-        val smile = (v("mouthSmileLeft") + v("mouthSmileRight")) / 2
-        val mw = r * (.3f + smile * .3f); val mh = r * (.05f + v("jawOpen") * .45f)
-        paint.color = 0xFF200020.toInt()
-        c.drawOval(nose.x - mw, nose.y + r * .45f - mh, nose.x + mw, nose.y + r * .45f + mh, paint)
-        c.restore(); reset()
+        c.clipPath(Path().apply {
+            addOval(x0 - fw * .25f, y0 - fh * .5f, x1 + fw * .25f, y1 + fh * .05f, Path.Direction.CW)
+        })
+        c.drawBitmap(s.cut, 0f, 0f, paint)
+        c.restore()
     }
 }

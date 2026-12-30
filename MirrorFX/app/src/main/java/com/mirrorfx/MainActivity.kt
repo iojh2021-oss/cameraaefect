@@ -2,6 +2,9 @@ package com.mirrorfx
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
+import android.graphics.drawable.GradientDrawable
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.os.*
@@ -27,6 +30,15 @@ class MainActivity : ComponentActivity() {
     private lateinit var screen: ImageView
     private var mode = Mode.CLONES
     private var front = true
+    private var torch = false
+    private var camera: Camera? = null
+    private var lastUri: android.net.Uri? = null
+
+    private fun openLast() {
+        val uri = lastUri ?: return toast("هنوز عکسی ذخیره نشده")
+        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    }
     private var last: Scene? = null          // used on worker thread only
     private var shown: Bitmap? = null
 
@@ -44,31 +56,50 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        screen = ImageView(this)
-        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        fun row(vararg items: Pair<String, () -> Unit>) = panel.addView(LinearLayout(this).apply {
-            items.forEach { (label, action) ->
-                addView(Button(context).apply { text = label; setOnClickListener { action() } },
-                    LinearLayout.LayoutParams(0, -2, 1f))
-            }
-        })
-        row(*Mode.entries.map { m -> m.title to { mode = m } }.toTypedArray())
-        row("افزودن لایه" to { worker.execute { last?.let(fx::capture) }; mode = Mode.MERGE },
-            "یکی شدن" to { worker.execute { fx.fuse = !fx.fuse } },
-            "پاک کردن" to { worker.execute { fx.clear() } })
-        row("چرخش دوربین" to { front = !front; startCamera() }, "ذخیره عکس" to { save() })
-        panel.addView(SeekBar(this).apply {      // number of clones
-            max = 5; progress = 3
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, v: Int, user: Boolean) { fx.count = v + 1 }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
-            })
-        })
+        screen = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        val grid = Grid(this)
+        fun bar(vararg v: View) = LinearLayout(this).apply {
+            gravity = Gravity.CENTER; setPadding(0, 16, 0, 16)
+            v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+        }
+        fun label(t: String, size: Float = 13f, tap: (TextView) -> Unit) = TextView(this).apply {
+            text = t; textSize = size; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+            setPadding(0, 12, 0, 12); setOnClickListener { tap(this) }
+        }
+        var delay = 0; var editEv = false; var ev = 0
+        val ruler = Ruler(this) { step ->
+            if (editEv) camera?.let { cam ->
+                val range = cam.cameraInfo.exposureState.exposureCompensationRange
+                ev = (ev + step).coerceIn(range.lower, range.upper)
+                cam.cameraControl.setExposureCompensationIndex(ev)
+            } else fx.count = (fx.count + step).coerceIn(1, 6)
+        }
+        val top = bar(
+            label("⚡", 20f) { torch = !torch; camera?.cameraControl?.enableTorch(torch) },
+            label("⏱ 0", 16f) { delay = when (delay) { 0 -> 3; 3 -> 10; else -> 0 }; it.text = "⏱ $delay" },
+            label("▦", 22f) { grid.visibility = if (grid.visibility == View.VISIBLE) View.GONE else View.VISIBLE },
+            label("✕", 20f) { worker.execute { fx.clear() } })
+        val chips = bar(
+            label("FX\n${mode.title}") { mode = Mode.entries[(mode.ordinal + 1) % Mode.entries.size]; it.text = "FX\n${mode.title}" },
+            label("حاله\n◂▸") { editEv = false },
+            label("EV\n◂▸") { editEv = true },
+            label("لایه\n＋") { worker.execute { last?.let(fx::capture) } },
+            label("ادغام\n◎") { worker.execute { fx.fuse = !fx.fuse } })
+        val shutter = View(this).apply {
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(8, Color.GRAY) }
+            setOnClickListener { postDelayed({ save() }, delay * 1000L) }
+        }
+        val size = (72 * resources.displayMetrics.density).toInt()
+        val bottom = bar(label("🖼", 26f) { openLast() })
+        bottom.addView(shutter, LinearLayout.LayoutParams(size, size))
+        bottom.addView(label("⟲", 32f) { front = !front; torch = false; startCamera() }, LinearLayout.LayoutParams(0, -2, 1f))
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setBackgroundColor(Color.BLACK)
-            addView(screen, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(panel)
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            addView(top)
+            addView(FrameLayout(context).apply { addView(screen); addView(grid) }, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(ruler, LinearLayout.LayoutParams(-1, size * 2 / 3))
+            addView(chips); addView(bottom)
         })
         val ask = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
             if (ok) startCamera() else toast("بدون اجازه دوربین، برنامه کار نمی‌کند")
@@ -86,7 +117,7 @@ class MainActivity : ComponentActivity() {
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(worker, ::process)
             provider.unbindAll()
-            provider.bindToLifecycle(this, if (front) CameraSelector.DEFAULT_FRONT_CAMERA
+            camera = provider.bindToLifecycle(this, if (front) CameraSelector.DEFAULT_FRONT_CAMERA
                 else CameraSelector.DEFAULT_BACK_CAMERA, analysis)
         }, mainExecutor)
     }
@@ -104,28 +135,27 @@ class MainActivity : ComponentActivity() {
         // cut every detected person out of the background
         val px = IntArray(frame.width * frame.height)
         frame.getPixels(px, 0, frame.width, 0, 0, frame.width, frame.height)
-        val keep = BooleanArray(px.size)
+        val conf = FloatArray(px.size)
         body.segmentationMasks().ifPresent { masks ->
             masks.forEach { mask ->
                 val buf = ByteBufferExtractor.extract(mask).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                for (i in px.indices) if (buf.get(i) > .5f) keep[i] = true
+                for (i in px.indices) conf[i] = maxOf(conf[i], buf.get(i))
                 mask.close()
             }
         }
-        for (i in px.indices) if (!keep[i]) px[i] = 0
+        for (i in px.indices) {
+            val alpha = (((conf[i] - .3f) / .5f).coerceIn(0f, 1f) * 255).toInt()
+            px[i] = (px[i] and 0x00FFFFFF) or (alpha shl 24)
+        }
         val cut = Bitmap.createBitmap(px, frame.width, frame.height, Bitmap.Config.ARGB_8888)
 
         // faces, matched to each body by nose position
-        var faces = emptyList<Map<String, Float>>()
+        var faces = emptyList<List<NormalizedLandmark>?>()
         if (mode == Mode.AVATAR || mode == Mode.BEHIND) {
-            val r = face.detectForVideo(image, time)
-            val shapes = r.faceBlendshapes().orElse(emptyList())
+            val found = face.detectForVideo(image, time).faceLandmarks()
             faces = body.landmarks().map { p ->
-                val near = r.faceLandmarks().indices.minByOrNull { i ->
-                    val n = r.faceLandmarks()[i][1]; hypot(n.x() - p[0].x(), n.y() - p[0].y())
-                }
-                near?.let { i -> shapes.getOrNull(i)?.associate { c -> c.categoryName() to c.score() } }
-                    ?: emptyMap()
+                found.minByOrNull { hypot(it[1].x() - p[0].x(), it[1].y() - p[0].y()) }
+                    ?.takeIf { hypot(it[1].x() - p[0].x(), it[1].y() - p[0].y()) < .15f }
             }
         }
         val scene = Scene(frame, cut, body.landmarks(), faces)
@@ -142,9 +172,10 @@ class MainActivity : ComponentActivity() {
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
         contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        lastUri = uri
         toast("در گالری ذخیره شد")
     }
 
-    private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+    private fun toast(t: String) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() }
     override fun onDestroy() { super.onDestroy(); worker.shutdown() }
 }
