@@ -3,6 +3,9 @@ package com.mirrorfx
 import android.Manifest
 import android.content.ContentValues
 import android.content.Intent
+import android.util.Size
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import android.graphics.drawable.GradientDrawable
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import android.content.pm.PackageManager
@@ -29,7 +32,7 @@ class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val fx = Effects()
     private lateinit var screen: ImageView
-    private var mode = Mode.CLONES
+    private var mode = Mode.PORTRAIT
     private var front = true
     private var torch = false
     private var camera: Camera? = null
@@ -37,8 +40,10 @@ class MainActivity : ComponentActivity() {
 
     private fun openLast() {
         val uri = lastUri ?: return toast("هنوز عکسی ذخیره نشده")
-        startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "image/jpeg")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        }.onFailure { toast("برنامه‌ای برای نمایش عکس پیدا نشد") }
     }
     private var last: Scene? = null          // used on worker thread only
     private var shown: Bitmap? = null
@@ -73,19 +78,36 @@ class MainActivity : ComponentActivity() {
                 val range = cam.cameraInfo.exposureState.exposureCompensationRange
                 ev = (ev + step).coerceIn(range.lower, range.upper)
                 cam.cameraControl.setExposureCompensationIndex(ev)
-            } else fx.count = (fx.count + step).coerceIn(1, 6)
+            } else { fx.count = (fx.count + step).coerceIn(1, 6) }
+            Unit
         }
         val top = bar(
             label("⚡", 20f) { torch = !torch; camera?.cameraControl?.enableTorch(torch) },
             label("⏱ 0", 16f) { delay = when (delay) { 0 -> 3; 3 -> 10; else -> 0 }; it.text = "⏱ $delay" },
             label("▦", 22f) { grid.visibility = if (grid.visibility == View.VISIBLE) View.GONE else View.VISIBLE },
             label("✕", 20f) { worker.execute { fx.clear() } })
+        val title = label("", 14f) {}
+        val filters = ArrayList<TextView>()
+        fun select(i: Int) {
+            mode = Mode.entries[i]
+            title.text = "فیلتر ${i + 1} از ${Mode.entries.size} : ${mode.title}"
+            filters.forEachIndexed { j, v ->
+                v.setTextColor(if (j == i) Color.BLACK else Color.WHITE)
+                v.setBackgroundColor(if (j == i) Color.CYAN else 0xFF222222.toInt())
+            }
+        }
+        val strip = LinearLayout(this)
+        Mode.entries.forEachIndexed { i, f ->
+            val button = label("${i + 1}\n${f.title}", 12f) { select(i) }
+            filters.add(button)
+            strip.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(4, 0, 4, 0) })
+        }
+        select(mode.ordinal)
         val chips = bar(
-            label("FX\n${mode.title}") { mode = Mode.entries[(mode.ordinal + 1) % Mode.entries.size]; it.text = "FX\n${mode.title}" },
-            label("حاله\n◂▸") { editEv = false },
-            label("EV\n◂▸") { editEv = true },
-            label("لایه\n＋") { worker.execute { last?.let(fx::capture) } },
-            label("ادغام\n◎") { worker.execute { fx.fuse = !fx.fuse } })
+            label("تعداد ◂▸") { editEv = false },
+            label("نور ◂▸") { editEv = true },
+            label("＋ لایه") { worker.execute { last?.let(fx::capture) }; select(Mode.MERGE.ordinal) },
+            label("◎ ادغام") { worker.execute { fx.fuse = !fx.fuse } })
         val shutter = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(8, Color.GRAY) }
             setOnClickListener { postDelayed({ save() }, delay * 1000L) }
@@ -100,7 +122,7 @@ class MainActivity : ComponentActivity() {
             addView(top)
             addView(FrameLayout(context).apply { addView(screen); addView(grid) }, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(ruler, LinearLayout.LayoutParams(-1, size * 2 / 3))
-            addView(chips); addView(bottom)
+            addView(title); addView(strip); addView(chips); addView(bottom)
         })
         val ask = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
             if (ok) startCamera() else toast("بدون اجازه دوربین، برنامه کار نمی‌کند")
@@ -114,6 +136,8 @@ class MainActivity : ComponentActivity() {
         future.addListener({
             val provider = future.get()
             val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(
+                    Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build())
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(worker, ::process)
@@ -140,24 +164,7 @@ class MainActivity : ComponentActivity() {
         body.segmentationMasks().ifPresent { masks ->
             masks.forEach { mask ->
                 val buf = ByteBufferExtractor.extract(mask).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                // MediaPipe masks may be lower resolution than the camera frame.
-                // Scale frame coordinates into mask coordinates instead of assuming
-                // one mask value exists for every camera pixel.
-                val maskWidth = mask.width
-                val maskHeight = mask.height
-                if (maskWidth > 0 && maskHeight > 0) {
-                    for (y in 0 until frame.height) {
-                        val maskY = (y.toLong() * maskHeight / frame.height).toInt()
-                        for (x in 0 until frame.width) {
-                            val maskX = (x.toLong() * maskWidth / frame.width).toInt()
-                            val maskIndex = maskY * maskWidth + maskX
-                            if (maskIndex < buf.limit()) {
-                                val pixelIndex = y * frame.width + x
-                                conf[pixelIndex] = maxOf(conf[pixelIndex], buf.get(maskIndex))
-                            }
-                        }
-                    }
-                }
+                for (i in px.indices) conf[i] = maxOf(conf[i], buf.get(i))
                 mask.close()
             }
         }

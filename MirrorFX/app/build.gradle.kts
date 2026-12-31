@@ -18,7 +18,7 @@ val models by tasks.registering {
     doLast {
         dir.mkdirs()
         val base = "https://storage.googleapis.com/mediapipe-models"
-        mapOf("pose.task" to "$base/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+        mapOf("pose.task" to "$base/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
               "face.task" to "$base/face_landmarker/face_landmarker/float16/latest/face_landmarker.task")
             .forEach { (name, url) ->
                 val out = File(dir, name)

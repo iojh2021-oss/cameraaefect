@@ -4,7 +4,7 @@ import android.graphics.*
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import kotlin.math.*
 
-enum class Mode(val title: String) { CLONES("چندحاله"), AVATAR("آواتار"), BEHIND("پشت شخصیت"), MERGE("ترکیب") }
+enum class Mode(val title: String) { PORTRAIT("سه‌چهره"), NOIR("نوآر"), DANCE("رقص"), AVATAR("آواتار"), BEHIND("پشت"), MERGE("ترکیب") }
 
 /** cut = person with transparent background, poses = body landmarks, faces = blendshapes per person */
 class Scene(val frame: Bitmap, val cut: Bitmap, val poses: List<List<NormalizedLandmark>>,
@@ -20,7 +20,27 @@ class Effects {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val tints = intArrayOf(0xFF5CF2FF.toInt(), 0xFFFF5CD6.toInt(), 0xFFFFD75C.toInt(), 0xFF8CFF6B.toInt())
 
-    fun clear() { layers.clear(); history.clear() }
+    fun clear() { layers.clear(); history.clear(); lookLeft = null; lookRight = null }
+    private var lookLeft: Bitmap? = null
+    private var lookRight: Bitmap? = null
+    private var tick = 0
+
+    private fun gray(contrast: Float, light: Float) = ColorMatrixColorFilter(ColorMatrix().apply {
+        setSaturation(0f)
+        postConcat(ColorMatrix(floatArrayOf(contrast,0f,0f,0f,light, 0f,contrast,0f,0f,light,
+            0f,0f,contrast,0f,light, 0f,0f,0f,1f,0f)))
+    })
+
+    private fun studio(c: Canvas, w: Float, h: Float) {
+        paint.shader = RadialGradient(w / 2, h * .4f, h * .65f, 0xFF4A4542.toInt(), 0xFF050505.toInt(), Shader.TileMode.CLAMP)
+        c.drawRect(0f, 0f, w, h, paint); reset()
+    }
+
+    private fun draw(c: Canvas, b: Bitmap, dx: Float, alpha: Int, screen: Boolean = false) {
+        paint.alpha = alpha
+        paint.xfermode = if (screen) PorterDuffXfermode(PorterDuff.Mode.SCREEN) else null
+        c.drawBitmap(b, dx, 0f, paint); paint.xfermode = null; paint.alpha = 255
+    }
     fun capture(s: Scene) {
         if (layers.size == 5) layers.removeAt(0)
         val p = s.poses.firstOrNull()
@@ -31,23 +51,43 @@ class Effects {
         val w = s.frame.width.toFloat(); val h = s.frame.height.toFloat()
         val out = s.frame.copy(Bitmap.Config.ARGB_8888, true)
         val c = Canvas(out)
-        history.addLast(s.cut)
-        while (history.size > 40) history.removeFirst()
+        if (tick++ % 5 == 0) history.addLast(s.cut)      // one snapshot every few frames
+        while (history.size > 6) history.removeFirst()
         when (mode) {
-            Mode.CLONES -> {
-                for (i in count downTo 1) {     // soft echoes of earlier moments, always behind you
-                    val old = history[max(0, history.lastIndex - i * 5)]
-                    val ring = (i + 1) / 2; val side = if (i % 2 == 0) 1 else -1
-                    val k = 1f - ring * .04f
-                    c.save(); c.translate(side * ring * w * .17f, 0f); c.scale(k, k, w / 2, h)
-                    paint.alpha = max(60, 210 - ring * 50)
-                    c.drawBitmap(old, 0f, 0f, paint); c.restore()
+            Mode.PORTRAIT -> {
+                s.poses.firstOrNull()?.let { p ->        // remembers you each time you turn your head
+                    val yaw = (p[0].x() - (p[7].x() + p[8].x()) / 2) * w / max(shoulders(p, s.frame), 1f)
+                    if (yaw < -.11f) lookLeft = s.cut
+                    if (yaw > .11f) lookRight = s.cut
                 }
-                reset(); c.drawBitmap(s.cut, 0f, 0f, paint)
+                studio(c, w, h)
+                lookLeft?.let { draw(c, it, -w * .22f, 190, true) }
+                lookRight?.let { draw(c, it, w * .22f, 190, true) }
+                draw(c, s.cut, 0f, 225)
+                if (lookLeft == null || lookRight == null) {
+                    paint.color = Color.WHITE; paint.textSize = w * .045f; paint.textAlign = Paint.Align.CENTER
+                    c.drawText("سرت را به چپ و راست بچرخان", w / 2, h * .08f, paint); reset()
+                }
+            }
+            Mode.NOIR -> {
+                paint.colorFilter = gray(1.3f, 45f); c.drawBitmap(s.frame, 0f, 0f, paint)
+                paint.colorFilter = gray(1.1f, 0f)
+                for (i in count downTo 1) {
+                    val side = if (i % 2 == 0) 1 else -1
+                    draw(c, s.cut, side * ((i + 1) / 2) * w * .09f, 85)
+                }
+                paint.colorFilter = gray(.55f, -12f); draw(c, s.cut, 0f, 255); reset()
+            }
+            Mode.DANCE -> {
+                c.drawColor(0xFF05040D.toInt())
+                val past = history.toList().takeLast(count)
+                past.forEachIndexed { i, b ->           // older moments trail further and fainter
+                    draw(c, b, -(past.size - i) * w * .085f, 60 + i * 110 / max(1, past.size), true)
+                }
+                draw(c, s.cut, 0f, 235, true)
             }
             Mode.AVATAR -> {
-                paint.shader = LinearGradient(0f, 0f, 0f, h, 0xFF2B2522.toInt(), 0xFF0C0B0D.toInt(), Shader.TileMode.CLAMP)
-                c.drawRect(0f, 0f, w, h, paint); reset()
+                studio(c, w, h)
                 s.poses.forEachIndexed { i, p -> human(c, s, p, i) }
             }
             Mode.BEHIND -> s.poses.forEachIndexed { i, p ->   // character stands in front, you behind it
