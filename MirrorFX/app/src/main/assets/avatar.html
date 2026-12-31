@@ -1,0 +1,41 @@
+<meta name="viewport" content="width=device-width,initial-scale=1"><body style="margin:0;background:radial-gradient(#3a3a3c,#050505 75%);height:100vh">
+<div id="t" style="position:fixed;top:8px;width:100%;text-align:center;color:#aaa">در حال دریافت مدل…</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+<script type="module">
+import * as T from 'three';import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+const r=new T.WebGLRenderer({antialias:true,alpha:true,preserveDrawingBuffer:true});r.setPixelRatio(devicePixelRatio);r.setSize(innerWidth,innerHeight);
+r.shadowMap.enabled=true;r.toneMapping=T.ACESFilmicToneMapping;document.body.append(r.domElement);
+const s=new T.Scene(),cam=new T.PerspectiveCamera(30,innerWidth/innerHeight,.1,50);cam.position.set(0,1,4.2);
+s.add(new T.HemisphereLight(0xffffff,0x222233,1.2));
+const key=new T.DirectionalLight(0xfff0dd,2.5);key.position.set(2,3,3);key.castShadow=true;s.add(key);
+const rim=new T.DirectionalLight(0x88aaff,2);rim.position.set(-3,2,-2);s.add(rim);
+const floor=new T.Mesh(new T.PlaneGeometry(9,9),new T.ShadowMaterial({opacity:.5}));floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;s.add(floor);
+let model,B={},rest=new Map();
+window.load=url=>new GLTFLoader().load(url,g=>{if(model)s.remove(model);model=g.scene;B={};rest.clear();
+ const h=new T.Box3().setFromObject(model).getSize(new T.Vector3()).y;model.scale.multiplyScalar(1.75/h);
+ model.traverse(o=>{if(o.isMesh){o.castShadow=true;o.frustumCulled=false}if(o.isBone){B[o.name.replace(/^mixamorig\d*:?/,'')]=o;rest.set(o,o.quaternion.clone())}});
+ s.add(model);t.textContent=B.LeftArm?'':'این مدل اسکلت Mixamo ندارد'},undefined,()=>t.textContent='دریافت مدل ناموفق بود');
+load('https://threejs.org/examples/models/gltf/Michelle.glb');
+const V=()=>new T.Vector3(),Q=()=>new T.Quaternion();
+function aim(name,child,dir){const b=B[name],c=B[child];if(!b||!c)return;b.quaternion.copy(rest.get(b));b.updateWorldMatrix(true,true);
+ const cur=c.getWorldPosition(V()).sub(b.getWorldPosition(V())).normalize();
+ const w=Q().setFromUnitVectors(cur,dir.normalize()).multiply(b.getWorldQuaternion(Q()));
+ b.quaternion.copy(b.parent.getWorldQuaternion(Q()).invert().multiply(w));b.updateWorldMatrix(false,true)}
+let sm;
+window.pose=p=>{if(!model)return;const n=p.map(a=>new T.Vector3(a[0],-a[1],-a[2]));
+ sm=sm?sm.map((v,i)=>v.lerp(n[i],p[i][3]>.5?.5:.05)):n;
+ const d=(a,b)=>sm[b].clone().sub(sm[a]),mid=(a,b)=>sm[a].clone().add(sm[b]).multiplyScalar(.5),sh=d(12,11);
+ model.rotation.y=Math.atan2(-sh.z,sh.x);model.updateMatrixWorld(true);
+ aim('Spine','Spine1',mid(11,12).sub(mid(23,24)));
+ for(const [S,a,e,w,i,h,k,f,toe] of [['Left',11,13,15,19,23,25,27,31],['Right',12,14,16,20,24,26,28,32]]){
+  aim(S+'Arm',S+'ForeArm',d(a,e));aim(S+'ForeArm',S+'Hand',d(e,w));aim(S+'Hand',S+'HandMiddle1',d(w,i));
+  const legs=p[k][3]>.5,down=new T.Vector3(0,-1,0);
+  aim(S+'UpLeg',S+'Leg',legs?d(h,k):down.clone());aim(S+'Leg',S+'Foot',legs?d(k,f):down.clone());
+  if(legs)aim(S+'Foot',S+'ToeBase',d(f,toe))}
+ const face=sm[0].clone().sub(mid(7,8)),ear=d(8,7),head=B.Head;
+ if(head){head.quaternion.copy(rest.get(head)).multiply(Q().setFromEuler(new T.Euler(
+  T.MathUtils.clamp(-face.y*3,-.5,.5),Math.atan2(face.x,Math.abs(face.z))-model.rotation.y,Math.atan2(ear.y,ear.x))))}};
+window.shot=()=>{const c=document.createElement('canvas');c.width=r.domElement.width;c.height=r.domElement.height;
+ const x=c.getContext('2d');x.fillStyle='#151516';x.fillRect(0,0,c.width,c.height);x.drawImage(r.domElement,0,0);return c.toDataURL('image/jpeg',.95)};
+r.setAnimationLoop(()=>r.render(s,cam));
+</script>

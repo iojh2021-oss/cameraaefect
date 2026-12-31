@@ -34,6 +34,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var screen: ImageView
     private var mode = Mode.PORTRAIT
     private var front = true
+    private var quality = 1
+    private var smooth: FloatArray? = null
+    private lateinit var web: android.webkit.WebView
     private var torch = false
     private var camera: Camera? = null
     private var lastUri: android.net.Uri? = null
@@ -64,6 +67,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(state)
         screen = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
         val grid = Grid(this)
+        web = android.webkit.WebView(this).apply {
+            settings.javaScriptEnabled = true; setBackgroundColor(Color.BLACK); visibility = View.GONE
+            loadDataWithBaseURL("https://localhost/", assets.open("avatar.html").bufferedReader().readText(), "text/html", "utf-8", null)
+        }
+        val pick = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            val bytes = uri?.let { contentResolver.openInputStream(it)?.use { s -> s.readBytes() } } ?: return@registerForActivityResult
+            val data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            web.evaluateJavascript("load('data:model/gltf-binary;base64,$data')", null)
+        }
         fun bar(vararg v: View) = LinearLayout(this).apply {
             gravity = Gravity.CENTER; setPadding(0, 16, 0, 16)
             v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
@@ -91,9 +103,11 @@ class MainActivity : ComponentActivity() {
         fun select(i: Int) {
             mode = Mode.entries[i]
             title.text = "فیلتر ${i + 1} از ${Mode.entries.size} : ${mode.title}"
+            web.visibility = if (mode == Mode.AVATAR) View.VISIBLE else View.GONE
             filters.forEachIndexed { j, v ->
                 v.setTextColor(if (j == i) Color.BLACK else Color.WHITE)
-                v.setBackgroundColor(if (j == i) Color.CYAN else 0xFF222222.toInt())
+                v.background = GradientDrawable().apply {
+                    cornerRadius = 48f; setColor(if (j == i) 0xFFFFB300.toInt() else 0xFF1C1C1F.toInt()) }
             }
         }
         val strip = LinearLayout(this)
@@ -107,7 +121,9 @@ class MainActivity : ComponentActivity() {
             label("تعداد ◂▸") { editEv = false },
             label("نور ◂▸") { editEv = true },
             label("＋ لایه") { worker.execute { last?.let(fx::capture) }; select(Mode.MERGE.ordinal) },
-            label("◎ ادغام") { worker.execute { fx.fuse = !fx.fuse } })
+            label("◎ ادغام") { worker.execute { fx.fuse = !fx.fuse } },
+            label("720p") { quality = (quality + 1) % 3; it.text = listOf("480p", "720p", "1080p")[quality]; startCamera() },
+            label("مدل 3D") { pick.launch("*/*") })
         val shutter = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(8, Color.GRAY) }
             setOnClickListener { postDelayed({ save() }, delay * 1000L) }
@@ -120,7 +136,7 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setBackgroundColor(Color.BLACK)
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             addView(top)
-            addView(FrameLayout(context).apply { addView(screen); addView(grid) }, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(FrameLayout(context).apply { addView(screen); addView(web); addView(grid) }, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(ruler, LinearLayout.LayoutParams(-1, size * 2 / 3))
             addView(title); addView(strip); addView(chips); addView(bottom)
         })
@@ -137,7 +153,7 @@ class MainActivity : ComponentActivity() {
             val provider = future.get()
             val analysis = ImageAnalysis.Builder()
                 .setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(ResolutionStrategy(
-                    Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build())
+                    listOf(Size(640, 480), Size(1280, 720), Size(1920, 1080))[quality], ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build())
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(worker, ::process)
@@ -168,6 +184,9 @@ class MainActivity : ComponentActivity() {
                 mask.close()
             }
         }
+        // blend with the previous mask so edges do not flicker
+        smooth?.takeIf { s -> s.size == conf.size }?.let { old -> for (i in conf.indices) conf[i] = conf[i] * .7f + old[i] * .3f }
+        smooth = conf
         for (i in px.indices) {
             val alpha = (((conf[i] - .3f) / .5f).coerceIn(0f, 1f) * 255).toInt()
             px[i] = (px[i] and 0x00FFFFFF) or (alpha shl 24)
@@ -183,6 +202,10 @@ class MainActivity : ComponentActivity() {
                     ?.takeIf { hypot(it[1].x() - p[0].x(), it[1].y() - p[0].y()) < .15f }
             }
         }
+        if (mode == Mode.AVATAR) body.worldLandmarks().firstOrNull()?.let { p ->
+            val json = p.joinToString(",", "pose([", "])") { "[${it.x()},${it.y()},${it.z()},${it.visibility().orElse(0f)}]" }
+            runOnUiThread { web.evaluateJavascript(json, null) }
+        }
         val scene = Scene(frame, cut, body.landmarks(), faces)
         last = scene
         val out = fx.render(mode, scene)
@@ -190,7 +213,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun save() {
-        val bmp = shown ?: return
+        if (mode != Mode.AVATAR) { shown?.let(::store); return }
+        web.evaluateJavascript("shot()") { result ->
+            val bytes = android.util.Base64.decode(result.trim('"').substringAfter(","), android.util.Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let(::store)
+        }
+    }
+
+    private fun store(bmp: Bitmap) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "mirrorfx_${System.currentTimeMillis()}.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
